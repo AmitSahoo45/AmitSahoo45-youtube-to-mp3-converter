@@ -7,14 +7,15 @@ import { useGoogleReCaptcha } from 'react-google-recaptcha-v3'
 import { toast, Toaster } from 'react-hot-toast'
 import { MP4Type } from '@/helper/types'
 import { isAllowedDownloadUrl } from '@/helper/safeUrl'
+import { getXPostId } from '@/helper/xPost'
 import DownloadSection from './DownloadSection'
 
-type ConvertFormat = 'mp3' | 'mp4'
+type ConvertFormat = 'mp3' | 'mp4' | 'gif'
 
 const FilerHandler = () => {
     const [text, setText] = useState('')
     const [videoTitle, setVideoTitle] = useState('')
-    const [downloadableFile, setDownloadableFile] = useState(null)
+    const [downloadableFile, setDownloadableFile] = useState<string | null>(null)
     const [isLoadingMp3, setIsLoadingMp3] = useState(false)
     const [isLoadingMp4, setIsLoadingMp4] = useState(false)
     const [mp4Details, setMp4Details] = useState<MP4Type | null>(null)
@@ -25,7 +26,8 @@ const FilerHandler = () => {
     const { executeRecaptcha } = useGoogleReCaptcha()
 
     const parsedVideoId = useMemo(() => (text.trim() ? getVideoId(text).id : null), [text])
-    const urlState = !text.trim() ? 'empty' : parsedVideoId ? 'valid' : 'invalid'
+    const xPostId = useMemo(() => getXPostId(text), [text])
+    const urlState = !text.trim() ? 'empty' : parsedVideoId || xPostId ? 'valid' : 'invalid'
     const hasResult = Boolean(downloadableFile || mp4Details)
 
     const convertToMp3 = async () => {
@@ -36,6 +38,7 @@ const FilerHandler = () => {
 
         setLastFormat('mp3')
         setMp4Details(null)
+        setDownloadableFile(null)
         setIsLoadingMp3(true)
 
         if (!executeRecaptcha) {
@@ -86,6 +89,36 @@ const FilerHandler = () => {
             if (response.data.success) {
                 setMp4Details(response.data)
                 toast.success('Video ready for download!')
+            } else {
+                throw new Error(response.data.error || 'Conversion failed')
+            }
+        } catch (error: any) {
+            toast.error(error.response?.data?.error || 'Conversion failed')
+        } finally {
+            setIsLoadingMp4(false)
+        }
+    }
+
+    const convertToGif = async () => {
+        setLastFormat('gif')
+        setMp4Details(null)
+        setDownloadableFile(null)
+        setIsLoadingMp4(true)
+
+        if (!executeRecaptcha) {
+            setIsLoadingMp4(false)
+            return toast.error('reCAPTCHA not available')
+        }
+
+        const token = await executeRecaptcha('convert_to_gif')
+
+        try {
+            const response = await axios.post('/api/convert', { token, text: xPostId, type: 'gif' })
+
+            if (response.data.success) {
+                setDownloadableFile(new URL(response.data.link, window.location.origin).href)
+                setVideoTitle(response.data.title)
+                toast.success('GIF ready for download!')
             } else {
                 throw new Error(response.data.error || 'Conversion failed')
             }
@@ -156,7 +189,8 @@ const FilerHandler = () => {
     const handleKeyDown = (e: React.KeyboardEvent) => {
         if (e.key !== 'Enter' || isLoading) return
         e.preventDefault()
-        if (lastFormat === 'mp3') convertToMp3()
+        if (xPostId) convertToGif()
+        else if (lastFormat === 'mp3') convertToMp3()
         else if (lastFormat === 'mp4') convertToMp4()
         else toast('Choose MP3 or MP4')
     }
@@ -174,12 +208,12 @@ const FilerHandler = () => {
             {!converterInView && (
                 <div className="fixed top-16 left-0 right-0 z-30 border-b border-white/10 bg-[#0f0f1a]/90 backdrop-blur-md px-4 py-3">
                     <div className="max-w-4xl mx-auto flex flex-col sm:flex-row gap-2">
-                        <label htmlFor="youtube-url-sticky" className="sr-only">YouTube URL</label>
+                        <label htmlFor="youtube-url-sticky" className="sr-only">YouTube or X URL</label>
                         <input
                             id="youtube-url-sticky"
                             type="url"
                             className="modern-input !py-2.5 !text-sm"
-                            placeholder="Paste YouTube URL here..."
+                            placeholder="Paste YouTube or X URL here..."
                             value={text}
                             onChange={(e) => setText(e.target.value)}
                             onKeyDown={handleKeyDown}
@@ -187,10 +221,10 @@ const FilerHandler = () => {
                             aria-invalid={urlState === 'invalid'}
                         />
                         <div className="flex gap-2 shrink-0">
-                            <button type="button" className="gradient-btn !py-2.5 !px-4" onClick={convertToMp4} disabled={isLoading}>
-                                MP4
+                            <button type="button" className="gradient-btn !py-2.5 !px-4" onClick={xPostId ? convertToGif : convertToMp4} disabled={isLoading}>
+                                {xPostId ? 'GIF' : 'MP4'}
                             </button>
-                            <button type="button" className="secondary-btn !py-2.5 !px-4" onClick={convertToMp3} disabled={isLoading}>
+                            <button type="button" className="secondary-btn !py-2.5 !px-4 disabled:opacity-50" onClick={convertToMp3} disabled={isLoading || Boolean(xPostId)}>
                                 MP3
                             </button>
                         </div>
@@ -218,7 +252,7 @@ const FilerHandler = () => {
 
                     <div id="converter" ref={converterRef} className="fade-in-up delay-3 glass-card p-6 sm:p-8 md:p-10 max-w-2xl mx-auto scroll-mt-24">
                         <label htmlFor="youtube-url" className="block text-left text-sm font-medium text-slate-200 mb-2">
-                            YouTube URL
+                            YouTube or X URL
                         </label>
                         <div className="relative mb-2">
                             <div className="absolute left-5 top-1/2 -translate-y-1/2 z-10">
@@ -230,12 +264,12 @@ const FilerHandler = () => {
                                 id="youtube-url"
                                 type="url"
                                 className="modern-input !pr-28"
-                                placeholder="Paste YouTube URL here..."
+                                placeholder="Paste YouTube or X URL here..."
                                 value={text}
                                 onChange={(e) => setText(e.target.value)}
                                 onKeyDown={handleKeyDown}
                                 disabled={isLoading}
-                                aria-label="YouTube URL"
+                                aria-label="YouTube or X URL"
                                 aria-invalid={urlState === 'invalid'}
                                 aria-describedby="url-status"
                             />
@@ -262,7 +296,7 @@ const FilerHandler = () => {
                             </div>
                         </div>
                         <p id="url-status" className={`mb-4 text-sm text-left min-h-[1.25rem] ${urlState === 'invalid' ? 'text-pink-400' : urlState === 'valid' ? 'text-green-400' : 'text-transparent'}`}>
-                            {urlState === 'invalid' ? 'Invalid YouTube URL' : urlState === 'valid' ? 'Valid YouTube URL' : '.'}
+                            {urlState === 'invalid' ? 'Invalid URL' : urlState === 'valid' ? (xPostId ? 'Valid X post URL' : 'Valid YouTube URL') : '.'}
                         </p>
 
                         {/* Action Buttons */}
@@ -270,7 +304,7 @@ const FilerHandler = () => {
                             <button
                                 type="button"
                                 className={`gradient-btn flex-1 pulse-glow ${isLoadingMp4 ? 'opacity-70 cursor-not-allowed' : ''}`}
-                                onClick={convertToMp4}
+                                onClick={xPostId ? convertToGif : convertToMp4}
                                 disabled={isLoading}
                             >
                                 <span className="flex items-center justify-center gap-2">
@@ -287,16 +321,16 @@ const FilerHandler = () => {
                                             <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" />
                                             </svg>
-                                            Download MP4
+                                            {xPostId ? 'Download GIF' : 'Download MP4'}
                                         </>
                                     )}
                                 </span>
                             </button>
                             <button
                                 type="button"
-                                className={`secondary-btn flex-1 ${isLoadingMp3 ? 'opacity-70 cursor-not-allowed' : ''}`}
+                                className={`secondary-btn flex-1 disabled:opacity-50 ${isLoadingMp3 ? 'opacity-70 cursor-not-allowed' : ''}`}
                                 onClick={convertToMp3}
-                                disabled={isLoading}
+                                disabled={isLoading || Boolean(xPostId)}
                             >
                                 <span className="flex items-center justify-center gap-2">
                                     {isLoadingMp3 ? (
@@ -331,7 +365,7 @@ const FilerHandler = () => {
                         <div ref={resultsRef}>
                             {isAllowedDownloadUrl(downloadableFile) && (
                                 <div className="download-card mt-8 pt-6 border-t border-white/10 text-center">
-                                    <h3 className="text-xl font-semibold mb-2">Your MP3 is Ready!</h3>
+                                    <h3 className="text-xl font-semibold mb-2">Your {lastFormat === 'gif' ? 'GIF' : 'MP3'} is Ready!</h3>
                                     <p className="text-slate-300 mb-6 text-sm truncate max-w-full px-4">
                                         {videoTitle}
                                     </p>
@@ -345,7 +379,7 @@ const FilerHandler = () => {
                                                 <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                                                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
                                                 </svg>
-                                                Download MP3
+                                                Download {lastFormat === 'gif' ? 'GIF' : 'MP3'}
                                             </span>
                                         </button>
                                     </a>
