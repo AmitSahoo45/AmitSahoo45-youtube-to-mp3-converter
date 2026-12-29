@@ -248,7 +248,7 @@ const FilerHandler = ({ title: heading, intro, defaultFormat }: FilerHandlerProp
       }
       setResults((current) => ({
         ...current,
-        [place]: key ? { link: gifFile(key), gifKey: key } : { title, link: data.link },
+        [place]: key ? { link: `${gifFile(key)}&save=1`, gifKey: key } : { title, link: data.link },
       }))
     } catch (error) {
       if (request.signal.aborted) return
