@@ -52,7 +52,7 @@ export default async function handler(
             return res.status(400).json({ success: false, error: 'reCAPTCHA verification failed' });
 
         if (score < 0.5)
-            return res.status(400).json({ success: false, error: 'Get outta here' });
+            return res.status(400).json({ success: false, error: 'Verification failed. Refresh the page and try again.' });
 
         if (type === 'gif') {
             // X answers 404 to clients without a browser-like User-Agent.
