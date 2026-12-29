@@ -2,724 +2,481 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react'
 import axios from 'axios'
-import getVideoId from 'get-video-id'
 import { useGoogleReCaptcha } from 'react-google-recaptcha-v3'
-import { toast, Toaster } from 'react-hot-toast'
-import { MP4Type } from '@/helper/types'
+import type { ConvertFormat, Format } from '@/helper/types'
+import type { Look } from '@/helper/print/press'
+import { gifFile, gifPicture, videoPicture } from '@/helper/pictures'
+import { NO_GIF, explainFailure, explainLink, type Problem } from '@/helper/problems'
 import { isAllowedDownloadUrl } from '@/helper/safeUrl'
-import { getXPostId } from '@/helper/xPost'
-import DownloadSection from './DownloadSection'
+import { readLink, type Source } from '@/helper/source'
+import { useVideoDetails } from '@/helper/useVideoDetails'
+import { isXGifKey } from '@/helper/xPost'
+import DownloadSection, { playableFormats } from './DownloadSection'
+import { ProblemIcon, SaveIcon } from './Icons'
+import Stage from './Stage'
 
-type ConvertFormat = 'mp3' | 'mp4' | 'gif'
+export type FilerHandlerProps = {
+  title: string
+  intro: string
+  defaultFormat: ConvertFormat
+}
 
-const FilerHandler = () => {
-    const [text, setText] = useState('')
-    const [videoTitle, setVideoTitle] = useState('')
-    const [downloadableFile, setDownloadableFile] = useState<string | null>(null)
-    const [isLoadingMp3, setIsLoadingMp3] = useState(false)
-    const [isLoadingMp4, setIsLoadingMp4] = useState(false)
-    const [mp4Details, setMp4Details] = useState<MP4Type | null>(null)
-    const [lastFormat, setLastFormat] = useState<ConvertFormat | null>(null)
-    const resultsRef = useRef<HTMLDivElement>(null)
-    const converterRef = useRef<HTMLDivElement>(null)
-    const [converterInView, setConverterInView] = useState(true)
-    const { executeRecaptcha } = useGoogleReCaptcha()
+type Result = {
+  title?: string
+  link?: string
+  formats?: Format[]
+  gifKey?: string
+}
 
-    const parsedVideoId = useMemo(() => (text.trim() ? getVideoId(text).id : null), [text])
-    const xPostId = useMemo(() => getXPostId(text), [text])
-    const urlState = !text.trim() ? 'empty' : parsedVideoId || xPostId ? 'valid' : 'invalid'
-    const hasResult = Boolean(downloadableFile || mp4Details)
+const KEYS: { value: ConvertFormat; about: string }[] = [
+  { value: 'mp3', about: 'Sound only' },
+  { value: 'mp4', about: 'Video with sound' },
+]
 
-    const convertToMp3 = async () => {
-        if (text === '') return toast.error('Please enter a YouTube URL')
+/* Free films that anybody may copy. */
+const EXAMPLES = [
+  { id: 'WhWc3b3KhnY', name: 'Spring' },
+  { id: 'PVGeM40dABA', name: 'Coffee Run' },
+  { id: 'aqz-KE-bpKQ', name: 'Big Buck Bunny' },
+]
 
-        const { id } = getVideoId(text)
-        if (!id) return toast.error('Invalid YouTube URL')
+const clock = (seconds: number) =>
+  `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
 
-        setLastFormat('mp3')
-        setMp4Details(null)
-        setDownloadableFile(null)
-        setIsLoadingMp3(true)
+const FilerHandler = ({ title: heading, intro, defaultFormat }: FilerHandlerProps) => {
+  const [text, setText] = useState('')
+  const [source, setSource] = useState<Source | null>(null)
+  const [format, setFormat] = useState<ConvertFormat>(defaultFormat)
+  const [results, setResults] = useState<Record<string, Result>>({})
+  const [making, setMaking] = useState(false)
+  const [seconds, setSeconds] = useState(0)
+  const [problem, setProblem] = useState<Problem | null>(null)
 
-        if (!executeRecaptcha) {
-            setIsLoadingMp3(false)
-            return toast.error('reCAPTCHA not available')
-        }
+  const formRef = useRef<HTMLFormElement>(null)
+  const inputRef = useRef<HTMLInputElement>(null)
+  const mainKeyRef = useRef<HTMLButtonElement & HTMLAnchorElement>(null)
+  const requestRef = useRef<AbortController | null>(null)
+  const typingRef = useRef<ReturnType<typeof setTimeout>>()
+  const { executeRecaptcha } = useGoogleReCaptcha()
+  const securityCheckRef = useRef(executeRecaptcha)
 
-        const token = await executeRecaptcha('convert_to_mp3')
+  /* Every kind of link works on every page. The GIF page only words things for posts on X. */
+  const wantsGif = defaultFormat === 'gif'
+  const mainFormat = wantsGif ? 'mp3' : defaultFormat
 
-        try {
-            const response = await axios.post('/api/convert', { token, text: id, type: 'mp3' })
+  const isPost = source?.site === 'x'
+  const videoId = source && !isPost ? source.id : null
+  const details = useVideoDetails(videoId)
+  const result = source ? results[`${source.id}:${format}`] : undefined
+  const gifKey = result?.gifKey
+  const picture = useMemo(
+    () => (videoId ? videoPicture(videoId) : gifKey ? gifPicture(gifKey) : null),
+    [videoId, gifKey]
+  )
 
-            if (response.data.success) {
-                setDownloadableFile(response.data.link || null)
-                setVideoTitle(response.data.title)
-                toast.success('Audio ready for download!')
-            } else {
-                throw new Error(response.data.error || 'Conversion failed')
-            }
-        } catch (error: any) {
-            toast.error(error.response?.data?.error || 'Conversion failed')
-        } finally {
-            setIsLoadingMp3(false)
-        }
+  const name = format.toUpperCase()
+  const doing = format === 'gif' ? 'Getting' : 'Making'
+  const otherFormat: ConvertFormat = format === 'mp3' ? 'mp4' : 'mp3'
+  const sourceTitle = isPost
+    ? source.author
+      ? `Post by @${source.author}`
+      : 'Post on X'
+    : details?.title || result?.title || `youtu.be/${videoId}`
+
+  const look: Look = !source ? 'link' : making ? `making-${format}` : result ? format : 'video'
+
+  /** A post has only one thing to save, so its GIF is fetched at once. */
+  const open = (found: Source) => {
+    setSource(found)
+    setProblem(null)
+    if (found.site === 'x') convert('gif', found)
+    else setFormat(mainFormat)
+  }
+
+  /** Handles a link that arrived whole: pasted, or sent with Enter. */
+  const takeLink = (link: string) => {
+    clearTimeout(typingRef.current)
+    const found = readLink(link)
+    setText(link.trim())
+    if (found) open(found)
+    else setProblem(explainLink(link, wantsGif))
+    return Boolean(found)
+  }
+
+  const typeLink = (value: string, pasted: boolean) => {
+    clearTimeout(typingRef.current)
+    if (pasted) {
+      takeLink(value)
+      return
     }
+    setText(value)
+    setProblem(null)
+    // Somebody typing a link by hand may still be adding to it, and the number of a post has no fixed length.
+    const found = readLink(value)
+    if (found) typingRef.current = setTimeout(() => open(found), found.site === 'x' ? 1500 : 700)
+  }
 
-    const convertToMp4 = async () => {
-        if (text === '') return toast.error('Please enter a YouTube URL')
+  const startOver = () => {
+    setSource(null)
+    setText('')
+    setProblem(null)
+  }
 
-        const { id } = getVideoId(text)
-        if (!id) return toast.error('Invalid YouTube URL')
+  const paste = async () => {
+    try {
+      if (!takeLink(await navigator.clipboard.readText())) inputRef.current?.focus()
+    } catch {
+      setProblem({
+        title: 'Your browser blocked the Paste button',
+        detail: 'Press and hold the box to paste, or use Ctrl+V or Cmd+V.',
+      })
+      inputRef.current?.focus()
+    }
+  }
 
-        setLastFormat('mp4')
-        setDownloadableFile(null)
-        setVideoTitle('')
-        setIsLoadingMp4(true)
+  // A link can be pasted anywhere on the page.
+  useEffect(() => {
+    const onPaste = (event: ClipboardEvent) => {
+      if (making || (event.target as HTMLElement | null)?.closest?.('input, textarea')) return
+      const copied = event.clipboardData?.getData('text') || ''
+      if (!copied.trim() || (source && !readLink(copied))) return
+      event.preventDefault()
+      formRef.current?.scrollIntoView({ block: 'end' })
+      if (!takeLink(copied)) inputRef.current?.focus({ preventScroll: true })
+    }
+    document.addEventListener('paste', onPaste)
+    return () => document.removeEventListener('paste', onPaste)
+  })
 
-        if (!executeRecaptcha) {
-            setIsLoadingMp4(false)
-            return toast.error('reCAPTCHA not available')
+  // As the box changes, keep it on the screen and keep the keyboard on the next thing to press.
+  const lastLook = useRef<Look>('link')
+  useEffect(() => {
+    if (lastLook.current === look) return
+    lastLook.current = look
+    const next = look === 'link' ? inputRef.current : mainKeyRef.current
+    next?.focus({ preventScroll: true })
+    formRef.current?.scrollIntoView({ block: 'end' })
+  }, [look])
+
+  useEffect(() => {
+    if (!making) return
+    setSeconds(0)
+    const started = Date.now()
+    const timer = setInterval(() => setSeconds(Math.floor((Date.now() - started) / 1000)), 250)
+    return () => clearInterval(timer)
+  }, [making])
+
+  // Many people wait in another tab, so the tab says how it is going.
+  useEffect(() => {
+    if (look === 'link' || look === 'video') return
+    const before = document.title
+    document.title = making ? `${doing} your ${name}` : `${name} ready: ${sourceTitle}`
+    return () => {
+      document.title = before
+    }
+  }, [look, making, doing, name, sourceTitle])
+
+  useEffect(() => {
+    securityCheckRef.current = executeRecaptcha
+  }, [executeRecaptcha])
+
+  useEffect(
+    () => () => {
+      clearTimeout(typingRef.current)
+      requestRef.current?.abort()
+    },
+    []
+  )
+
+  const convert = async (type: ConvertFormat, from = source) => {
+    if (making || !from) return
+    const place = `${from.id}:${type}`
+    setFormat(type)
+    setProblem(null)
+    if (results[place]) return
+
+    const request = new AbortController()
+    requestRef.current = request
+    setMaking(true)
+
+    try {
+      // On a slow connection, Google's script can still be on its way.
+      const giveUp = Date.now() + 10_000
+      while (!securityCheckRef.current && !request.signal.aborted && Date.now() < giveUp) {
+        await new Promise((resolve) => setTimeout(resolve, 150))
+      }
+      if (request.signal.aborted) return
+      if (!securityCheckRef.current) {
+        setProblem({
+          title: 'The security check did not load',
+          detail: 'Turn off any content blocker for this site, reload the page and try again.',
+        })
+        return
+      }
+
+      const token = await securityCheckRef.current(`convert_to_${type}`)
+      const { data } = await axios.post(
+        '/api/convert',
+        { token, text: from.id, type },
+        { signal: request.signal }
+      )
+      if (request.signal.aborted) return
+      if (!data?.success) throw new Error('Conversion failed')
+
+      const title = data.title || details?.title || 'Your video'
+
+      if (type === 'mp4') {
+        const formats = playableFormats(data.formats)
+        if (formats.length === 0) {
+          setProblem({
+            title: 'No MP4 with sound for this video',
+            detail: 'YouTube does not offer one that can be saved. You can still save the sound as an MP3.',
+          })
+          return
         }
+        setResults((current) => ({ ...current, [place]: { title, formats } }))
+        return
+      }
 
-        const token = await executeRecaptcha('convert_to_mp4')
-
-        try {
-            const response = await axios.post('/api/convert', { token, text: id, type: 'mp4' })
-
-            if (response.data.success) {
-                setMp4Details(response.data)
-                toast.success('Video ready for download!')
-            } else {
-                throw new Error(response.data.error || 'Conversion failed')
-            }
-        } catch (error: any) {
-            toast.error(error.response?.data?.error || 'Conversion failed')
-        } finally {
-            setIsLoadingMp4(false)
-        }
+      const key = type === 'gif' ? new URL(data.link, location.origin).searchParams.get('gif') : null
+      if (type === 'gif' ? !isXGifKey(key) : !isAllowedDownloadUrl(data.link)) {
+        setProblem({
+          title: 'The download link was not safe to use',
+          detail: `${type === 'gif' ? 'Get the GIF' : 'Convert this video'} again for a new link.`,
+        })
+        return
+      }
+      setResults((current) => ({
+        ...current,
+        [place]: key ? { link: gifFile(key), gifKey: key } : { title, link: data.link },
+      }))
+    } catch (error) {
+      if (request.signal.aborted) return
+      if (type === 'gif' && axios.isAxiosError(error) && error.response?.status === 404) {
+        // Trying again would not help, so go back to the box for another link.
+        setSource(null)
+        setProblem(NO_GIF)
+      } else setProblem(explainFailure(error, type))
+    } finally {
+      if (requestRef.current === request) {
+        requestRef.current = null
+        setMaking(false)
+      }
     }
+  }
 
-    const convertToGif = async () => {
-        setLastFormat('gif')
-        setMp4Details(null)
-        setDownloadableFile(null)
-        setIsLoadingMp4(true)
+  const cancel = () => {
+    requestRef.current?.abort()
+    requestRef.current = null
+    setMaking(false)
+  }
 
-        if (!executeRecaptcha) {
-            setIsLoadingMp4(false)
-            return toast.error('reCAPTCHA not available')
-        }
+  const news = making
+    ? isPost
+      ? 'Looking for the GIF in this post.'
+      : 'Longer videos take longer. Keep this page open.'
+    : result
+      ? `Your ${name} is ready.${isPost ? ' It saves as an MP4.' : ''}`
+      : details?.channel || ''
 
-        const token = await executeRecaptcha('convert_to_gif')
+  return (
+    <section className="hero" data-look={look}>
+      <Stage look={look} picture={picture} />
 
-        try {
-            const response = await axios.post('/api/convert', { token, text: xPostId, type: 'gif' })
+      <div className="hero-words gutter pt-4 sm:pt-7">
+        <h1 data-on-art className="max-w-[8em] [@media(max-height:34rem)]:max-w-none">
+          {heading}
+        </h1>
+        <p
+          data-on-art
+          className="mt-5 max-w-[26ch] text-xl leading-snug min-[1360px]:absolute min-[1360px]:bottom-14 min-[1360px]:right-[var(--gutter)] min-[1360px]:mt-0 min-[1360px]:text-[1.375rem] [@media(max-height:34rem)]:mt-2 [@media(max-height:34rem)]:max-w-none"
+        >
+          {intro}
+        </p>
+      </div>
 
-            if (response.data.success) {
-                setDownloadableFile(new URL(response.data.link, window.location.origin).href)
-                setVideoTitle(response.data.title)
-                toast.success('GIF ready for download!')
-            } else {
-                throw new Error(response.data.error || 'Conversion failed')
-            }
-        } catch (error: any) {
-            toast.error(error.response?.data?.error || 'Conversion failed')
-        } finally {
-            setIsLoadingMp4(false)
-        }
-    }
-
-    const getNumber = (): number => {
-        if (!mp4Details?.thumbnail) return 0
-        if (mp4Details.thumbnail.length === 1) return 0
-        return mp4Details.thumbnail.length - 2
-    }
-
-    const downloadFile = () => {
-        if (downloadableFile || mp4Details) {
-            toast('Your download has started!', {
-                icon: '🎉',
-                style: {
-                    background: 'rgba(30, 30, 50, 0.95)',
-                    color: '#fff',
-                    border: '1px solid rgba(0, 212, 255, 0.3)',
-                }
-            })
-        }
-    }
-
-    const pasteFromClipboard = async () => {
-        try {
-            const clip = (await navigator.clipboard.readText()).trim()
-            if (!clip) return toast.error('Clipboard is empty')
-            setText(clip)
-        } catch {
-            toast.error('Could not read clipboard')
-        }
-    }
-
-    const fetchRegionDetails = async () => {
-        try {
-            await fetch('/api/getCountry')
-        } catch (error: any) { /* empty */ }
-    }
-
-    useEffect(() => {
-        fetchRegionDetails()
-    }, [])
-
-    useEffect(() => {
-        const el = converterRef.current
-        if (!el) return
-        const observer = new IntersectionObserver(
-            ([entry]) => setConverterInView(entry.isIntersecting),
-            { threshold: 0.2, rootMargin: '-80px 0px 0px 0px' }
-        )
-        observer.observe(el)
-        return () => observer.disconnect()
-    }, [])
-
-    useEffect(() => {
-        if (!hasResult) return
-        resultsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
-    }, [hasResult, downloadableFile, mp4Details])
-
-    const isLoading = isLoadingMp3 || isLoadingMp4
-
-    const handleKeyDown = (e: React.KeyboardEvent) => {
-        if (e.key !== 'Enter' || isLoading) return
-        e.preventDefault()
-        if (xPostId) convertToGif()
-        else if (lastFormat === 'mp3') convertToMp3()
-        else if (lastFormat === 'mp4') convertToMp4()
-        else toast('Choose MP3 or MP4')
-    }
-
-    return (
-        <>
-            {/* Animated Background */}
-            <div className="bg-mesh" />
-            <div className="particles">
-                {[...Array(8)].map((_, i) => (
-                    <div key={i} className="particle" />
-                ))}
+      <form
+        ref={formRef}
+        noValidate
+        data-on-art
+        className="dock gutter pb-4 pt-5 sm:pb-5"
+        onSubmit={(event) => {
+          event.preventDefault()
+          if (!source) takeLink(text)
+        }}
+      >
+        {!source ? (
+          <div key="link" className="arrive max-w-[56rem]">
+            <label htmlFor="link" className="font-medium">
+              {wantsGif ? 'Paste a link to a post on X' : 'Paste a YouTube link'}
+            </label>
+            <div className="field mt-2">
+              <input
+                ref={inputRef}
+                id="link"
+                type="url"
+                inputMode="url"
+                enterKeyHint="go"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder={wantsGif ? 'x.com/name/status/' : 'youtube.com/watch?v='}
+                value={text}
+                onChange={(event) => {
+                  const { inputType } = event.nativeEvent as InputEvent
+                  typeLink(event.target.value, /^insertFrom(Paste|Drop)/.test(inputType || ''))
+                }}
+                aria-invalid={Boolean(problem)}
+                aria-describedby={problem ? 'link-problem' : undefined}
+              />
+              {text ? (
+                <button
+                  type="button"
+                  className="key key-small"
+                  onClick={() => {
+                    startOver()
+                    inputRef.current?.focus()
+                  }}
+                >
+                  Clear
+                </button>
+              ) : (
+                <button type="button" className="key key-small key-main" onClick={paste}>
+                  Paste
+                </button>
+              )}
+            </div>
+            <div className="mt-3 min-h-[1.5rem] leading-snug">
+              {problem ? (
+                <p id="link-problem" role="alert" className="flex gap-2">
+                  <ProblemIcon />
+                  <span>
+                    <strong className="font-semibold">{problem.title}.</strong> {problem.detail}
+                  </span>
+                </p>
+              ) : wantsGif ? (
+                <p>In X, choose Share under the post, then Copy link.</p>
+              ) : (
+                <p>
+                  <span className="hidden sm:inline">No link? </span>Try{' '}
+                  {EXAMPLES.map((film, index) => (
+                    <span key={film.id}>
+                      <button
+                        type="button"
+                        className="underline decoration-1 underline-offset-[0.2em] hover:decoration-2"
+                        onClick={() => takeLink(`https://youtu.be/${film.id}`)}
+                      >
+                        {film.name}
+                      </button>
+                      {[', ', ' or ', ''][index]}
+                    </span>
+                  ))}
+                </p>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div
+            key="video"
+            className="arrive grid gap-x-10 gap-y-4 md:grid-cols-[minmax(0,1fr)_22rem] md:items-end lg:grid-cols-[minmax(0,1fr)_minmax(24rem,34rem)]"
+          >
+            <div aria-live="polite" className="min-h-[5.75rem] md:min-h-[7.75rem]">
+              <p className="line-clamp-2 text-[1.625rem] font-medium leading-[1.1] tracking-[-0.03em] md:text-[2rem]">
+                {sourceTitle}
+              </p>
+              {problem ? (
+                <p role="alert" className="mt-2 flex gap-2 leading-snug">
+                  <ProblemIcon />
+                  <span>
+                    <strong className="font-semibold">{problem.title}.</strong> {problem.detail}
+                  </span>
+                </p>
+              ) : (
+                <p className="mt-1.5 truncate text-soft">{news}</p>
+              )}
             </div>
 
-            {!converterInView && (
-                <div className="fixed top-16 left-0 right-0 z-30 border-b border-white/10 bg-[#0f0f1a]/90 backdrop-blur-md px-4 py-3">
-                    <div className="max-w-4xl mx-auto flex flex-col sm:flex-row gap-2">
-                        <label htmlFor="youtube-url-sticky" className="sr-only">YouTube or X URL</label>
-                        <input
-                            id="youtube-url-sticky"
-                            type="url"
-                            className="modern-input !py-2.5 !text-sm"
-                            placeholder="Paste YouTube or X URL here..."
-                            value={text}
-                            onChange={(e) => setText(e.target.value)}
-                            onKeyDown={handleKeyDown}
-                            disabled={isLoading}
-                            aria-invalid={urlState === 'invalid'}
-                        />
-                        <div className="flex gap-2 shrink-0">
-                            <button type="button" className="gradient-btn !py-2.5 !px-4" onClick={xPostId ? convertToGif : convertToMp4} disabled={isLoading}>
-                                {xPostId ? 'GIF' : 'MP4'}
-                            </button>
-                            <button type="button" className="secondary-btn !py-2.5 !px-4 disabled:opacity-50" onClick={convertToMp3} disabled={isLoading || Boolean(xPostId)}>
-                                MP3
-                            </button>
-                        </div>
-                    </div>
+            <div>
+              {making ? (
+                <button
+                  ref={mainKeyRef}
+                  type="button"
+                  aria-disabled="true"
+                  className="key key-main w-full justify-between text-xl"
+                >
+                  {doing} your {name}
+                  <span aria-hidden="true" className="tabular-nums">
+                    {clock(seconds)}
+                  </span>
+                </button>
+              ) : result?.link ? (
+                <a ref={mainKeyRef} href={result.link} download className="key key-main text-xl">
+                  <SaveIcon />
+                  Save {name}
+                </a>
+              ) : result?.formats ? (
+                <DownloadSection formats={result.formats} mainRef={mainKeyRef} />
+              ) : isPost ? (
+                <button
+                  ref={mainKeyRef}
+                  type="button"
+                  className="key key-main w-full text-xl"
+                  onClick={() => convert('gif')}
+                >
+                  Get the GIF
+                </button>
+              ) : (
+                <div className="grid grid-cols-2 gap-2">
+                  {KEYS.map(({ value, about }) => (
+                    <button
+                      key={value}
+                      ref={value === mainFormat ? mainKeyRef : undefined}
+                      type="button"
+                      onClick={() => convert(value)}
+                      className={`key flex-col items-start justify-center gap-0 ${value === mainFormat ? 'key-main' : ''}`}
+                    >
+                      <span className="text-2xl tracking-[-0.03em]">{value.toUpperCase()}</span>
+                      <span className="text-base font-normal">{about}</span>
+                    </button>
+                  ))}
                 </div>
-            )}
+              )}
 
-            <section className={`${hasResult ? 'pt-10 pb-8' : 'min-h-[80vh]'} flex flex-col items-center justify-center px-4 py-12`}>
-                <div className="text-center max-w-4xl mx-auto">
-                    <div className="fade-in-up mb-6">
-                        <div className="inline-flex items-center gap-3 glass-card-sm px-5 py-2.5 mb-8">
-                            <div className="w-2.5 h-2.5 rounded-full bg-green-400 animate-pulse" />
-                            <span className="text-sm font-medium text-slate-200">Free • No Registration • Unlimited</span>
-                        </div>
-                    </div>
+              <div className="-mx-3.5 mt-1.5 flex justify-between">
+                {making ? (
+                  <button type="button" className="quiet" onClick={cancel}>
+                    Cancel
+                  </button>
+                ) : (
+                  <button type="button" className="quiet" onClick={startOver}>
+                    Use another link
+                  </button>
+                )}
+                {result && !making && !isPost && (
+                  <button type="button" className="quiet" onClick={() => convert(otherFormat)}>
+                    {results[`${source.id}:${otherFormat}`] ? 'Back to the' : 'Get the'} {otherFormat.toUpperCase()}
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
 
-                    <h1 className="fade-in-up delay-1 text-4xl sm:text-5xl md:text-6xl lg:text-7xl font-bold mb-6 leading-tight">
-                        Convert YouTube to{' '}
-                        <span className="gradient-text">MP3 & MP4</span>
-                    </h1>
-
-                    <p className="fade-in-up delay-2 text-lg sm:text-xl text-slate-300 mb-10 max-w-2xl mx-auto leading-relaxed">
-                        Download YouTube as MP3 or MP4. MP4 up to 1080p. No account required.
-                    </p>
-
-                    <div id="converter" ref={converterRef} className="fade-in-up delay-3 glass-card p-6 sm:p-8 md:p-10 max-w-2xl mx-auto scroll-mt-24">
-                        <label htmlFor="youtube-url" className="block text-left text-sm font-medium text-slate-200 mb-2">
-                            YouTube or X URL
-                        </label>
-                        <div className="relative mb-2">
-                            <div className="absolute left-5 top-1/2 -translate-y-1/2 z-10">
-                                <svg className="w-6 h-6 text-slate-400" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
-                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13.828 10.172a4 4 0 00-5.656 0l-4 4a4 4 0 105.656 5.656l1.102-1.101m-.758-4.899a4 4 0 005.656 0l4-4a4 4 0 00-5.656-5.656l-1.1 1.1" />
-                                </svg>
-                            </div>
-                            <input
-                                id="youtube-url"
-                                type="url"
-                                className="modern-input !pr-28"
-                                placeholder="Paste YouTube or X URL here..."
-                                value={text}
-                                onChange={(e) => setText(e.target.value)}
-                                onKeyDown={handleKeyDown}
-                                disabled={isLoading}
-                                aria-label="YouTube or X URL"
-                                aria-invalid={urlState === 'invalid'}
-                                aria-describedby="url-status"
-                            />
-                            <div className="absolute right-3 top-1/2 -translate-y-1/2 z-10 flex items-center gap-1">
-                                {text && (
-                                    <button
-                                        type="button"
-                                        className="px-2 py-1 text-xs font-medium text-slate-300 hover:text-white rounded-md"
-                                        onClick={() => setText('')}
-                                        disabled={isLoading}
-                                        aria-label="Clear URL"
-                                    >
-                                        ✕
-                                    </button>
-                                )}
-                                <button
-                                    type="button"
-                                    className="px-2.5 py-1.5 text-xs font-semibold text-cyan-300 bg-white/5 border border-white/10 rounded-lg hover:bg-white/10 disabled:opacity-50"
-                                    onClick={pasteFromClipboard}
-                                    disabled={isLoading}
-                                >
-                                    Paste
-                                </button>
-                            </div>
-                        </div>
-                        <p id="url-status" className={`mb-4 text-sm text-left min-h-[1.25rem] ${urlState === 'invalid' ? 'text-pink-400' : urlState === 'valid' ? 'text-green-400' : 'text-transparent'}`}>
-                            {urlState === 'invalid' ? 'Invalid URL' : urlState === 'valid' ? (xPostId ? 'Valid X post URL' : 'Valid YouTube URL') : '.'}
-                        </p>
-
-                        {/* Action Buttons */}
-                        <div className="flex flex-col sm:flex-row gap-3 sm:gap-4">
-                            <button
-                                type="button"
-                                className={`gradient-btn flex-1 pulse-glow ${isLoadingMp4 ? 'opacity-70 cursor-not-allowed' : ''}`}
-                                onClick={xPostId ? convertToGif : convertToMp4}
-                                disabled={isLoading}
-                            >
-                                <span className="flex items-center justify-center gap-2">
-                                    {isLoadingMp4 ? (
-                                        <>
-                                            <svg className="animate-spin w-5 h-5" viewBox="0 0 24 24">
-                                                <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" />
-                                                <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
-                                            </svg>
-                                            Processing...
-                                        </>
-                                    ) : (
-                                        <>
-                                            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" />
-                                            </svg>
-                                            {xPostId ? 'Download GIF' : 'Download MP4'}
-                                        </>
-                                    )}
-                                </span>
-                            </button>
-                            <button
-                                type="button"
-                                className={`secondary-btn flex-1 disabled:opacity-50 ${isLoadingMp3 ? 'opacity-70 cursor-not-allowed' : ''}`}
-                                onClick={convertToMp3}
-                                disabled={isLoading || Boolean(xPostId)}
-                            >
-                                <span className="flex items-center justify-center gap-2">
-                                    {isLoadingMp3 ? (
-                                        <>
-                                            <svg className="animate-spin w-5 h-5" viewBox="0 0 24 24">
-                                                <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none" />
-                                                <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
-                                            </svg>
-                                            Processing...
-                                        </>
-                                    ) : (
-                                        <>
-                                            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 19V6l12-3v13M9 19c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zm12-3c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zM9 10l12-3" />
-                                            </svg>
-                                            Download MP3
-                                        </>
-                                    )}
-                                </span>
-                            </button>
-                        </div>
-
-                        {/* Format Info */}
-                        <div className="mt-6 flex flex-wrap justify-center gap-3 text-xs text-slate-300">
-                            <span className="quality-badge">1080p</span>
-                            <span className="quality-badge">720p</span>
-                            <span className="quality-badge">480p</span>
-                            <span className="quality-badge">360p</span>
-                        </div>
-                        <p className="mt-3 text-xs text-slate-300">MP4: 360p–1080p · MP3: audio</p>
-
-                        <div ref={resultsRef}>
-                            {isAllowedDownloadUrl(downloadableFile) && (
-                                <div className="download-card mt-8 pt-6 border-t border-white/10 text-center">
-                                    <h3 className="text-xl font-semibold mb-2">Your {lastFormat === 'gif' ? 'GIF' : 'MP3'} is Ready!</h3>
-                                    <p className="text-slate-300 mb-6 text-sm truncate max-w-full px-4">
-                                        {videoTitle}
-                                    </p>
-                                    <a href={downloadableFile} download>
-                                        <button
-                                            type="button"
-                                            className="gradient-btn w-full sm:w-auto"
-                                            onClick={downloadFile}
-                                        >
-                                            <span className="flex items-center justify-center gap-2">
-                                                <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
-                                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
-                                                </svg>
-                                                Download {lastFormat === 'gif' ? 'GIF' : 'MP3'}
-                                            </span>
-                                        </button>
-                                    </a>
-                                </div>
-                            )}
-
-                            {mp4Details && (
-                                <DownloadSection
-                                    mp4Details={mp4Details}
-                                    downloadFile={downloadFile}
-                                    getNumber={getNumber}
-                                    embedded
-                                />
-                            )}
-                        </div>
-                    </div>
-
-                    {/* Trust Indicators */}
-                    <div className="fade-in-up delay-4 mt-10 flex flex-wrap justify-center gap-6 text-sm text-slate-300">
-                        <div className="flex items-center gap-2">
-                            <svg className="w-5 h-5 text-green-400" fill="currentColor" viewBox="0 0 20 20">
-                                <path fillRule="evenodd" d="M2.166 4.999A11.954 11.954 0 0010 1.944 11.954 11.954 0 0017.834 5c.11.65.166 1.32.166 2.001 0 5.225-3.34 9.67-8 11.317C5.34 16.67 2 12.225 2 7c0-.682.057-1.35.166-2.001zm11.541 3.708a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clipRule="evenodd" />
-                            </svg>
-                            100% Secure
-                        </div>
-                        <div className="flex items-center gap-2">
-                            <svg className="w-5 h-5 text-cyan-400" fill="currentColor" viewBox="0 0 20 20">
-                                <path fillRule="evenodd" d="M11.3 1.046A1 1 0 0112 2v5h4a1 1 0 01.82 1.573l-7 10A1 1 0 018 18v-5H4a1 1 0 01-.82-1.573l7-10a1 1 0 011.12-.38z" clipRule="evenodd" />
-                            </svg>
-                            Lightning Fast
-                        </div>
-                        <div className="flex items-center gap-2">
-                            <svg className="w-5 h-5 text-purple-400" fill="currentColor" viewBox="0 0 20 20">
-                                <path d="M10 2a6 6 0 00-6 6v3.586l-.707.707A1 1 0 004 14h12a1 1 0 00.707-1.707L16 11.586V8a6 6 0 00-6-6zM10 18a3 3 0 01-3-3h6a3 3 0 01-3 3z" />
-                            </svg>
-                            No Registration
-                        </div>
-                    </div>
-                </div>
-            </section>
-
-            {/* Features Section */}
-            <section className="px-4 py-16 sm:py-24">
-                <div className="max-w-6xl mx-auto">
-                    <div className="text-center mb-12 sm:mb-16">
-                        <h2 className="text-3xl sm:text-4xl font-bold mb-4">
-                            Why Choose <span className="gradient-text">YtToMP3</span>?
-                        </h2>
-                        <p className="text-gray-400 max-w-2xl mx-auto">
-                            Built by developers, for everyone. Experience the difference with our premium converter.
-                        </p>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
-                        {/* Feature 1 */}
-                        <div className="feature-card glass-card-sm p-6 text-center">
-                            <div className="feature-icon w-14 h-14 mx-auto mb-4 rounded-2xl bg-gradient-to-br from-green-500/20 to-emerald-600/20 border border-green-500/30 flex items-center justify-center">
-                                <svg className="w-7 h-7 text-green-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" />
-                                </svg>
-                            </div>
-                            <h3 className="font-semibold text-lg mb-2">100% Safe & Secure</h3>
-                            <p className="text-gray-400 text-sm">No malware, no phishing. Security is our top priority. Clean downloads guaranteed.</p>
-                        </div>
-
-                        {/* Feature 2 */}
-                        <div className="feature-card glass-card-sm p-6 text-center">
-                            <div className="feature-icon w-14 h-14 mx-auto mb-4 rounded-2xl bg-gradient-to-br from-cyan-500/20 to-blue-600/20 border border-cyan-500/30 flex items-center justify-center">
-                                <svg className="w-7 h-7 text-cyan-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 10V3L4 14h7v7l9-11h-7z" />
-                                </svg>
-                            </div>
-                            <h3 className="font-semibold text-lg mb-2">Lightning Fast</h3>
-                            <p className="text-gray-400 text-sm">Convert and download in seconds. Our optimized servers ensure rapid processing.</p>
-                        </div>
-
-                        {/* Feature 3 */}
-                        <div className="feature-card glass-card-sm p-6 text-center">
-                            <div className="feature-icon w-14 h-14 mx-auto mb-4 rounded-2xl bg-gradient-to-br from-purple-500/20 to-violet-600/20 border border-purple-500/30 flex items-center justify-center">
-                                <svg className="w-7 h-7 text-purple-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 18h.01M8 21h8a2 2 0 002-2V5a2 2 0 00-2-2H8a2 2 0 00-2 2v14a2 2 0 002 2z" />
-                                </svg>
-                            </div>
-                            <h3 className="font-semibold text-lg mb-2">All Devices</h3>
-                            <p className="text-gray-400 text-sm">Works on desktop, tablet, and mobile. No app installation required.</p>
-                        </div>
-
-                        {/* Feature 4 */}
-                        <div className="feature-card glass-card-sm p-6 text-center">
-                            <div className="feature-icon w-14 h-14 mx-auto mb-4 rounded-2xl bg-gradient-to-br from-pink-500/20 to-rose-600/20 border border-pink-500/30 flex items-center justify-center">
-                                <svg className="w-7 h-7 text-pink-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4.318 6.318a4.5 4.5 0 000 6.364L12 20.364l7.682-7.682a4.5 4.5 0 00-6.364-6.364L12 7.636l-1.318-1.318a4.5 4.5 0 00-6.364 0z" />
-                                </svg>
-                            </div>
-                            <h3 className="font-semibold text-lg mb-2">Unlimited & Free</h3>
-                            <p className="text-gray-400 text-sm">No limits, no registration, completely free. Convert as many videos as you want.</p>
-                        </div>
-                    </div>
-                </div>
-            </section>
-
-            <div className="section-divider max-w-4xl mx-auto" />
-
-            {/* How to Use Section */}
-            <section id="how-to" className="px-4 py-16 sm:py-20 scroll-mt-24">
-                <div className="max-w-4xl mx-auto">
-                    <div className="text-center mb-12">
-                        <h2 className="text-3xl sm:text-4xl font-bold mb-4">
-                            How to <span className="gradient-text">Download</span>
-                        </h2>
-                        <p className="text-gray-400">Three simple steps to get your favorite videos</p>
-                    </div>
-
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-8">
-                        {/* Step 1 */}
-                        <div className="relative text-center">
-                            <div className="w-12 h-12 mx-auto mb-4 rounded-full bg-gradient-to-br from-cyan-500 to-blue-600 flex items-center justify-center text-xl font-bold">
-                                1
-                            </div>
-                            <h3 className="font-semibold text-lg mb-2">Copy URL</h3>
-                            <p className="text-gray-400 text-sm">Find your video on YouTube and copy the URL from the address bar</p>
-                            {/* Connector line (hidden on mobile) */}
-                            <div className="hidden md:block absolute top-6 left-[60%] w-[80%] h-0.5 bg-gradient-to-r from-cyan-500/50 to-transparent" />
-                        </div>
-
-                        {/* Step 2 */}
-                        <div className="relative text-center">
-                            <div className="w-12 h-12 mx-auto mb-4 rounded-full bg-gradient-to-br from-purple-500 to-violet-600 flex items-center justify-center text-xl font-bold">
-                                2
-                            </div>
-                            <h3 className="font-semibold text-lg mb-2">Paste & Convert</h3>
-                            <p className="text-gray-400 text-sm">Paste the URL above and click the MP4 or MP3 button</p>
-                            <div className="hidden md:block absolute top-6 left-[60%] w-[80%] h-0.5 bg-gradient-to-r from-purple-500/50 to-transparent" />
-                        </div>
-
-                        {/* Step 3 */}
-                        <div className="text-center">
-                            <div className="w-12 h-12 mx-auto mb-4 rounded-full bg-gradient-to-br from-pink-500 to-rose-600 flex items-center justify-center text-xl font-bold">
-                                3
-                            </div>
-                            <h3 className="font-semibold text-lg mb-2">Download</h3>
-                            <p className="text-gray-400 text-sm">Choose your preferred quality and click download. That&apos;s it!</p>
-                        </div>
-                    </div>
-                </div>
-            </section>
-
-            <div className="section-divider max-w-4xl mx-auto" />
-
-            {/* SEO Content Section */}
-            <section className="px-4 py-16 sm:py-20">
-                <div className="max-w-4xl mx-auto">
-                    <article className="glass-card-sm p-6 sm:p-10">
-                        <h2 className="text-2xl sm:text-3xl font-bold mb-6 gradient-text">
-                            YouTube to MP3/MP4 Converter - Best Free Online Tool
-                        </h2>
-
-                        <div className="prose prose-invert prose-sm sm:prose-base max-w-none space-y-6 text-gray-300">
-                            <p>
-                                YouTube.com is the largest video sharing platform on the Internet. Every day millions of new videos are added.
-                                You can find all kinds of videos but YouTube does not offer a FREE downloading service for these videos.
-                            </p>
-
-                            <p>
-                                <strong className="text-white">YtToMP3</strong> allows you to download your favorite YouTube videos as MP3 (audio) or MP4 (video) files
-                                in the most efficient way. You are able to use YtToMP3 on any device – it is optimized to work on desktop,
-                                tablet and mobile devices. There is also no additional software or app needed.
-                            </p>
-
-                            <h3 className="text-xl font-semibold text-white mt-8 mb-4">How to download a YouTube video?</h3>
-
-                            <ol className="list-decimal list-inside space-y-3 ml-2">
-                                <li>Open YouTube.com and search for the video you would like to download.</li>
-                                <li>When you find the video, click on it and wait until it starts playing. Then, just copy the video URL from your browser address bar.</li>
-                                <li>Open YtToMP3 and paste the video URL in our converter. After that you will be able to choose the download format. You can choose between MP3 or MP4.</li>
-                                <li>Then, simply click on the Convert button. The conversion will be initiated, and may take a few minutes. We will try to convert the video in the best available quality.</li>
-                                <li>As soon as the conversion of the video is completed you will see a Download button. Just click on it, and the download shall start.</li>
-                            </ol>
-
-                            <div className="section-divider !my-8" />
-
-                            <h3 className="text-xl font-semibold text-white mb-4">YouTube to MP4 - High Quality Video Downloads</h3>
-                            <p>
-                                Convert YouTube to MP4 with high quality in 1080p, 2160p, 2K, 4K, 8K for free. Download YouTube video in MP4 format,
-                                no need to install software. Our online video converter does not require any installation on your PC,
-                                and you can convert videos in just 3 simple clicks!
-                            </p>
-
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 mt-8">
-                                <div className="glass-card-sm p-5">
-                                    <h4 className="font-semibold text-white mb-3 flex items-center gap-2">
-                                        <svg className="w-5 h-5 text-cyan-400" fill="currentColor" viewBox="0 0 20 20">
-                                            <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clipRule="evenodd" />
-                                        </svg>
-                                        Features
-                                    </h4>
-                                    <ul className="space-y-2 text-sm text-gray-400">
-                                        <li>• Free Convert and download YouTube to MP4</li>
-                                        <li>• Unlimited Video Download from YouTube</li>
-                                        <li>• Simple and Fast YouTube to MP4 Converter</li>
-                                        <li>• Supports converter video YouTube to MP3 and other formats</li>
-                                    </ul>
-                                </div>
-
-                                <div className="glass-card-sm p-5">
-                                    <h4 className="font-semibold text-white mb-3 flex items-center gap-2">
-                                        <svg className="w-5 h-5 text-purple-400" fill="currentColor" viewBox="0 0 20 20">
-                                            <path fillRule="evenodd" d="M18 10a8 8 0 11-16 0 8 8 0 0116 0zm-7-4a1 1 0 11-2 0 1 1 0 012 0zM9 9a1 1 0 000 2v3a1 1 0 001 1h1a1 1 0 100-2v-3a1 1 0 00-1-1H9z" clipRule="evenodd" />
-                                        </svg>
-                                        Instructions
-                                    </h4>
-                                    <ol className="space-y-2 text-sm text-gray-400 list-decimal list-inside">
-                                        <li>Copy URL of the YouTube video</li>
-                                        <li>Paste URL into the Search box and press Start</li>
-                                        <li>Choose the video format you want</li>
-                                        <li>Click Download button after conversion</li>
-                                    </ol>
-                                </div>
-                            </div>
-                        </div>
-                    </article>
-                </div>
-            </section>
-
-            {/* FAQ / More Info */}
-            <section className="px-4 py-16 pb-24">
-                <div className="max-w-5xl mx-auto">
-                    <h2 className="text-2xl sm:text-3xl font-bold mb-10 text-center">
-                        What Makes Us <span className="gradient-text">Different</span>
-                    </h2>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
-                        <div className="glass-card-sm p-6">
-                            <div className="flex items-start gap-4">
-                                <div className="flex-shrink-0 w-10 h-10 rounded-lg bg-green-500/20 flex items-center justify-center">
-                                    <svg className="w-5 h-5 text-green-400" fill="currentColor" viewBox="0 0 20 20">
-                                        <path fillRule="evenodd" d="M2.166 4.999A11.954 11.954 0 0010 1.944 11.954 11.954 0 0017.834 5c.11.65.166 1.32.166 2.001 0 5.225-3.34 9.67-8 11.317C5.34 16.67 2 12.225 2 7c0-.682.057-1.35.166-2.001zm11.541 3.708a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clipRule="evenodd" />
-                                    </svg>
-                                </div>
-                                <div>
-                                    <h3 className="font-semibold text-white mb-2">100% Safe and Secure</h3>
-                                    <p className="text-sm text-gray-400">Security is our first priority. Our website provides safe and clean YouTube files with no malware or viruses.</p>
-                                </div>
-                            </div>
-                        </div>
-
-                        <div className="glass-card-sm p-6">
-                            <div className="flex items-start gap-4">
-                                <div className="flex-shrink-0 w-10 h-10 rounded-lg bg-cyan-500/20 flex items-center justify-center">
-                                    <svg className="w-5 h-5 text-cyan-400" fill="currentColor" viewBox="0 0 20 20">
-                                        <path fillRule="evenodd" d="M11.3 1.046A1 1 0 0112 2v5h4a1 1 0 01.82 1.573l-7 10A1 1 0 018 18v-5H4a1 1 0 01-.82-1.573l7-10a1 1 0 011.12-.38z" clipRule="evenodd" />
-                                    </svg>
-                                </div>
-                                <div>
-                                    <h3 className="font-semibold text-white mb-2">Easy and Quick Download</h3>
-                                    <p className="text-sm text-gray-400">Simple interface for fast downloads. Just copy, paste, and download. No registration accounts needed.</p>
-                                </div>
-                            </div>
-                        </div>
-
-                        <div className="glass-card-sm p-6">
-                            <div className="flex items-start gap-4">
-                                <div className="flex-shrink-0 w-10 h-10 rounded-lg bg-purple-500/20 flex items-center justify-center">
-                                    <svg className="w-5 h-5 text-purple-400" fill="currentColor" viewBox="0 0 20 20">
-                                        <path d="M10 2a6 6 0 00-6 6v3.586l-.707.707A1 1 0 004 14h12a1 1 0 00.707-1.707L16 11.586V8a6 6 0 00-6-6zM10 18a3 3 0 01-3-3h6a3 3 0 01-3 3z" />
-                                    </svg>
-                                </div>
-                                <div>
-                                    <h3 className="font-semibold text-white mb-2">Without Restriction</h3>
-                                    <p className="text-sm text-gray-400">Convert and download YouTube MP3 and MP4 as much as you want without limitation and always free of cost.</p>
-                                </div>
-                            </div>
-                        </div>
-
-                        <div className="glass-card-sm p-6">
-                            <div className="flex items-start gap-4">
-                                <div className="flex-shrink-0 w-10 h-10 rounded-lg bg-pink-500/20 flex items-center justify-center">
-                                    <svg className="w-5 h-5 text-pink-400" fill="currentColor" viewBox="0 0 20 20">
-                                        <path fillRule="evenodd" d="M3 5a2 2 0 012-2h10a2 2 0 012 2v8a2 2 0 01-2 2h-2.22l.123.489.804.804A1 1 0 0113 18H7a1 1 0 01-.707-1.707l.804-.804L7.22 15H5a2 2 0 01-2-2V5zm5.771 7H5V5h10v7H8.771z" clipRule="evenodd" />
-                                    </svg>
-                                </div>
-                                <div>
-                                    <h3 className="font-semibold text-white mb-2">Full Platform Support</h3>
-                                    <p className="text-sm text-gray-400">Compatible with Windows, Mac, Linux, Android, and iPhone. Totally mobile-friendly website.</p>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            </section>
-
-            <section id="faq" className="px-4 py-16 pb-24 scroll-mt-24">
-                <div className="max-w-3xl mx-auto">
-                    <h2 className="text-2xl sm:text-3xl font-bold mb-8 text-center">
-                        <span className="gradient-text">FAQ</span>
-                    </h2>
-                    <div className="space-y-4">
-                        <details className="glass-card-sm p-5 text-left">
-                            <summary className="font-semibold cursor-pointer">Is it free?</summary>
-                            <p className="mt-3 text-sm text-slate-300">Yes. No account is required.</p>
-                        </details>
-                        <details className="glass-card-sm p-5 text-left">
-                            <summary className="font-semibold cursor-pointer">What qualities are available?</summary>
-                            <p className="mt-3 text-sm text-slate-300">MP4: 360p, 480p, 720p, and 1080p when the video has those formats. MP3 is audio only.</p>
-                        </details>
-                        <details className="glass-card-sm p-5 text-left">
-                            <summary className="font-semibold cursor-pointer">Can I download any video?</summary>
-                            <p className="mt-3 text-sm text-slate-300">Only convert content you have the right to download. Follow YouTube&apos;s terms and copyright law.</p>
-                        </details>
-                    </div>
-                </div>
-            </section>
-
-            <Toaster
-                position="top-center"
-                toastOptions={{
-                    duration: 3000,
-                    style: {
-                        background: 'rgba(30, 30, 50, 0.95)',
-                        color: '#fff',
-                        border: '1px solid rgba(255, 255, 255, 0.1)',
-                        borderRadius: '12px',
-                        backdropFilter: 'blur(10px)',
-                    },
-                    success: {
-                        iconTheme: {
-                            primary: '#00d4ff',
-                            secondary: '#fff',
-                        },
-                    },
-                    error: {
-                        iconTheme: {
-                            primary: '#f472b6',
-                            secondary: '#fff',
-                        },
-                    },
-                }}
-            />
-        </>
-    )
+        {/* On small phones this can take a line more until the web font arrives, so that line is always kept free. */}
+        <p className="mt-2 text-[0.875rem] leading-snug text-soft max-[379px]:min-h-[4.125em]">
+          Only {wantsGif ? 'save GIFs' : 'convert videos'} you have permission to use. Protected by reCAPTCHA.
+          Google&apos;s{' '}
+          <a className="underline underline-offset-2" href="https://policies.google.com/privacy">
+            privacy policy
+          </a>{' '}
+          and{' '}
+          <a className="underline underline-offset-2" href="https://policies.google.com/terms">
+            terms
+          </a>{' '}
+          apply.
+        </p>
+      </form>
+    </section>
+  )
 }
 
 export default FilerHandler
